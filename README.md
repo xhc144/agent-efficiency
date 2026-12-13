@@ -1,0 +1,78 @@
+# agent-efficiency
+
+**Codex Skill · 4.1.0** ｜ [技能说明](SKILL.md) · [更新记录](CHANGELOG.md) · [回归测试](test_gate.py)
+
+在 Codex 中按任务规模安排工作。简单问答直接处理，复杂任务先计划、再执行，交付前核对产物。可选的本地 MCP 服务和钩子负责记录项目用量、限制重复派工，并在接续工作时复用已有结果。
+
+## 工作方式
+
+- **费用估算**　按模型和每次请求的输入长度，分别计算普通输入、缓存读写和输出。20 万输入时提示减量，25 万时提示评估压缩或交接，超过 27.2 万时按长上下文档估算。
+- **派工和收尾**　子任务使用独立上下文，按历史用量预留费用。默认把 70% 用于执行，15% 用于修复复测，15% 用于保存验收。
+- **恢复和验收**　保存任务依赖、完成回执和文件摘要。恢复时核对产物是否变化，按实际进展接续。
+
+## 安装与自检
+
+适用于 macOS 上支持 MCP 和钩子的 Codex 环境。脚本使用 Python 3.11 或更高版本，建议用独立的 Python 环境。已有同名技能时先备份。
+
+```sh
+git clone https://github.com/xhc144/agent-efficiency.git ~/.codex/skills/agent-efficiency
+cd ~/.codex/skills/agent-efficiency
+python3 -m venv ~/.codex/agent-efficiency-venv
+~/.codex/agent-efficiency-venv/bin/python -m pip install PyMuPDF Pillow
+~/.codex/agent-efficiency-venv/bin/python -B test_gate.py
+```
+
+测试使用临时 HOME 和模拟用量，不启动付费模型。媒体文件校验还需要 `/opt/homebrew/bin/ffprobe`。本项目默认模型清单见 [gate.py](gate.py) 的 `MODELS`。终端派工依赖另行配置的 `lean-worker`，普通主会话不需要该配置。
+
+## 启用本地工具和钩子
+
+仅复制技能目录可供 Codex 读取操作说明。要启用自动记录和执行检查，请先审阅脚本，再将以下配置合并到 `~/.codex/config.toml`。把所有 `/ABS/HOME` 换成实际主目录的绝对路径。避免重复登记同名服务或钩子。
+
+```toml
+[mcp_servers.efficiency-context]
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python"
+args = ["-B", "/ABS/HOME/.codex/skills/agent-efficiency/gate.py", "mcp"]
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python /ABS/HOME/.codex/skills/agent-efficiency/gate.py hook"
+timeout = 8
+
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch|Edit|Write|exec_command|shell_command|Agent|spawn_agent|collaboration[.]spawn_agent|mcp__efficiency[-_]context__.*)$"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python /ABS/HOME/.codex/skills/agent-efficiency/gate.py hook"
+timeout = 8
+onFailure = "block"
+
+[[hooks.PreToolUse]]
+matcher = "^(mcp__.*|web_search.*|web[.]run|view_image|followup_task|send_message|collaboration[.](followup_task|send_message)|write_stdin|browser[.].*|image_gen.*)$"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python /ABS/HOME/.codex/skills/agent-efficiency/gate.py extra"
+timeout = 8
+onFailure = "block"
+
+[[hooks.PostToolUse]]
+matcher = "^(Agent|spawn_agent|collaboration[.]spawn_agent)$"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python /ABS/HOME/.codex/skills/agent-efficiency/gate.py hook"
+timeout = 8
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "/ABS/HOME/.codex/agent-efficiency-venv/bin/python /ABS/HOME/.codex/skills/agent-efficiency/gate.py hook"
+timeout = 8
+```
+
+重新加载 Codex，核对钩子及信任状态。应能看到 `register_plan`、`plan_status`、`checkpoint`、`complete_task`、`resume_plan` 五个工具。配置中的 `onFailure = "block"` 会在钩子运行失败时拦截对应操作。停用时移除以上配置块，再重新加载 Codex。
+
+## 费用与本地数据
+
+费用按可读取的用量记录和代码中的价格快照估算，不能代替账单。钩子在工具调用时检查进度，单次请求可能越过阈值。模型、价格和会话日志格式变化时，请重新核对 [更新记录](CHANGELOG.md) 和回归测试。
+
+计划存储在 `~/.codex/agent-plans/plans.sqlite`。本地脚本读取本机 Codex 会话用量及验收文件。不要把密钥、客户原文或其他敏感信息写入计划、证据或公开仓库。
