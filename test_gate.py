@@ -21,7 +21,10 @@ def rpc(n,**kw):return run('call',n,dict(plan_id=k,**kw))
 def emit(**kw):
     with log.open('a') as f:f.write(json.dumps(dict(payload=dict(turn_id=turn,**kw)))+'\n')
 def shell(cmd):return hook(tool_name='Bash',tool_input={'command':cmd})
-def plan(*ts,**kw):return rpc('register_plan',goal=g['digest'](turn),strategy='按顺序验收',tasks=list(ts),**kw)
+def plan(*ts,**kw):
+    strategy='按顺序验收'
+    if 'requests' in kw or 'tokens' in kw:strategy+=' user_limits=true'
+    return rpc('register_plan',goal=g['digest'](turn),strategy=strategy,tasks=list(ts),**kw)
 def finish(i,artifact='data',evidence='逐项检查行数与原文一致'):return rpc('complete_task',task_id=i,artifact=artifact,evidence=evidence)
 def note(proof,progress='阶段小样验证全部通过'):return rpc('checkpoint',progress=progress,next_step='检查输出总量再继续处理',proof=proof)
 b=dict(task_id='a',scope='part',objective='分析日志',deliverable='data',acceptance='检查行数')
@@ -330,7 +333,7 @@ for index in range(2):
     turn='stdio'+str(index);k=g['key']('qa',turn)
     gate_event('UserPromptSubmit',prompt='继续交付' if index else '重构组件')
     with subprocess.Popen([sys.executable,'-B',root/'gate.py','mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as childp:
-        assert server('initialize',protocolVersion='2025-06-18')['serverInfo']['version']=='4.1.0'
+        assert server('initialize',protocolVersion='2025-06-18')['serverInfo']['version']==(root/'VERSION').read_text().strip()
         assert len(server('tools/list')['tools'])==5
         if not index:
             emit(usage=v1,response_id='stdio-one')
@@ -397,3 +400,30 @@ with child1.open('a') as fp:
 use_child(command='pwd');shell('pwd')
 assert g['load'](k)['meter']['requests']==1 and g['total'](g['load'](k))==10530000
 print('PASS independent child, parent sync, alias guard and no recursive dispatch')
+
+# A completed legacy plan must never consume the next turn's budget.
+home=home/'resume-regression';home.mkdir();(home/'data').write_text('setup verified')
+start('已完成的核验');plan(one,requests=38,tokens=18000,budget_usd=5)
+emit(usage=dict(input_tokens=19205));manage('plan_status');finish('final');closed=k
+hint=start('继续执行新的测试')['hookSpecificOutput']['additionalContext']
+assert closed not in hint and 'requests' in hint
+deny(manage,'resume_plan',previous=closed)
+deny(rpc,'resume_plan',previous=closed)
+assert not g['load'](k)['tasks'] and 'successor' not in g['load'](closed)
+detail=g['budget_detail'](g['load'](closed))
+assert 'tokens 19205/18000' in detail and 'requests 1/38' in detail and '/$5.0' in detail
+spec=dict(goal='本轮独立测试',strategy='顺序核实',tasks=[one],budget_usd=5)
+for limits in (dict(requests=38),dict(tokens=18000),dict(requests=38,tokens=18000)):
+    deny(manage,'register_plan',**spec,**limits)
+    deny(rpc,'register_plan',**spec,**limits)
+manage('register_plan',**spec);pending=k
+for j in range(46):emit(usage=dict(input_tokens=510))
+hook(tool_name='mcp__example__read',tool_input={})
+s=manage('plan_status')
+assert s['budget']=={'launches':0} and s['meter']['requests']==46 and s['spent_tokens']==23460
+hint=start('继续未完成的测试')['hookSpecificOutput']['additionalContext']
+assert pending in hint and closed not in hint
+manage('resume_plan',previous=pending)
+s=manage('plan_status')
+assert s['spent_tokens']==23460 and s['budget_usd']==5 and s['phase']=='执行'
+print('PASS closed plans isolated, legacy preflight, optional count limits and unfinished work')

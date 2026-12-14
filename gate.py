@@ -3,6 +3,7 @@ import json, os, re, sys, sqlite3, hashlib, math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+VERSION = (ROOT/'VERSION').read_text().strip()
 MODELS = ['gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol']
 PROJECT = re.compile(r'大(?:型)?项目|跨模块|多模块|全栈|重构|从零(?:开始)?开发|批量(?:生成|修改|处理)|(?:开发|搭建|制作|做|实现).{0,16}(?:系统|网站|平台|应用|软件|小程序|项目|app)|(?:子\s*agent|多\s*agent|并行分工|并行开发|agent-efficiency)|build (?:an? )?(?:app|website|platform)|refactor',re.I)
 os.umask(0o077)
@@ -69,7 +70,8 @@ def enum(*values): return dict(type='string',enum=list(values))
 N=dict(type='integer',minimum=1)
 T['properties']['owner']=enum('main','agent','terminal')
 option(T,effort=enum('low','medium','high','xhigh'),units=N)
-option(schemas['register_plan'],requests=N,tokens=N,launches=dict(type='integer',minimum=0),
+count_limit=dict(N,description='仅用户明确指定此上限时填写，同时在 strategy 中单独写 user_limits=true。估算时省略。')
+option(schemas['register_plan'],requests=count_limit,tokens=count_limit,launches=dict(type='integer',minimum=0),
        budget_usd=dict(type='number',minimum=.01,description='按模型 API 价格折算的项目美元上限。默认按规模估算，非付款授权。'))
 schemas['checkpoint']=obj(plan_id=S,progress=S,next_step=S,proof=S)
 schemas['resume_plan']=obj(plan_id=S,previous=S)
@@ -132,19 +134,24 @@ def metrics(p):
     return p.setdefault('meter',dict(requests=0,tokens=0,launches=0,steps=0,mark=0))
 def status(p):
     result={k:v for k,v in p.items() if not k.startswith('_')}
-    result.update(version='4.1.0',**summary(p))
+    result.update(version=VERSION,**summary(p))
     if p.get('budget'):
         result.update(spent_tokens=spent(p),phase=phase(p))
     return result
 def spent(p):
     # Existing plans include outstanding holds in meter.tokens.
     return max(0,metrics(p)['tokens']-p.get('estimated_tokens',0))
-def rate(p):
+def limits(p):
     b=p.get('budget')
-    if not b:return 0
-    return max(spent(p)/b['tokens'] if b.get('tokens') else 0,
-               metrics(p)['requests']/b['requests'] if b.get('requests') else 0,
-               (total(p)+unpriced(p))/money(p['budget_usd']) if p.get('budget_usd') else 0)
+    if not b:return
+    if b.get('tokens'):yield 'tokens',spent(p),b['tokens']
+    if b.get('requests'):yield 'requests',metrics(p)['requests'],b['requests']
+    if p.get('budget_usd'):yield 'USD',total(p)+unpriced(p),money(p['budget_usd'])
+def rate(p):
+    return max((used/cap for _,used,cap in limits(p)),default=0)
+def budget_detail(p):
+    return '，'.join(f'{key} {used}/{cap}' if key!='USD' else f'费用估算 ${used/UNIT}/${cap/UNIT}'
+                    for key,used,cap in limits(p))
 def meter(p):
     r=rate(p)
     return next((x for x in (100,85,80,70,50) if r>=x/100),0)
@@ -158,16 +165,18 @@ def scopes(s):
 def minimum_units(t):
     values=re.findall(r'(\d[\d,]*)(万?)\s*(?:条|行|个|份|张|段|篇|封|页)',unicodedata.normalize('NFKC',t['objective']+' '+t['scope']))
     return max([1]+[int(n.replace(',',''))*(10000 if w else 1) for n,w in values])
-def previous_goal(p,goal):
-    from difflib import SequenceMatcher
-    clean=lambda s:CONTINUE.sub('',norm(s)).strip('，。！,：:')
-    target=clean(goal)[:600]
-    rows=db.execute("""SELECT id,json_extract(data,'$.goal') FROM plans
+def pending_goals(cwd,limit):
+    return db.execute("""SELECT id,json_extract(data,'$.goal') FROM plans
         WHERE json_extract(data,'$.cwd')=? AND json_extract(data,'$.goal') IS NOT NULL
         AND json_extract(data,'$.successor') IS NULL
         AND id NOT IN (SELECT json_extract(data,'$.resumed_from') FROM plans WHERE json_extract(data,'$.resumed_from') IS NOT NULL)
         AND (SELECT count(*) FROM json_each(data,'$.tasks'))>(SELECT count(*) FROM json_each(data,'$.done'))
-        ORDER BY updated DESC LIMIT 30""",(p['cwd'],))
+        ORDER BY updated DESC LIMIT ?""",(cwd,limit))
+def previous_goal(p,goal):
+    from difflib import SequenceMatcher
+    clean=lambda s:CONTINUE.sub('',norm(s)).strip('，。！,：:')
+    target=clean(goal)[:600]
+    rows=pending_goals(p['cwd'],30)
     for ident,old in rows:
         before=clean(old)[:600]
         if not before:continue
@@ -179,6 +188,9 @@ def validate_plan(p,a):
     if fallback and 'budget_usd' not in a:
         a=dict(a,budget_usd=float(fallback[1]))
         validate(a,schemas['register_plan'])
+    if 'requests' in a or 'tokens' in a:
+        require('user_limits=true' in a['strategy'].split(),
+                '请去掉 requests 和 tokens，用本轮编号重试。仅用户明确指定计数上限时在 strategy 中单独写 user_limits=true')
     if not p.get('goal') and not p.get('_fresh'):
         old=previous_goal(p,a['goal'])
         require(not old,f'同目录有相同未完成目标，请核对并 resume_plan(previous={old})；独立任务需区分目标和范围')
@@ -304,6 +316,7 @@ def call(name,a):
         require(old.get('cwd')==p['cwd'] and old.get('tasks') and not p['tasks'],'仅可接续同目录计划到空白轮次')
         later=db.execute("SELECT id FROM plans WHERE json_extract(data,'$.resumed_from')=? ORDER BY updated DESC LIMIT 1",(a['previous'],)).fetchone()
         require(not old.get('successor') and not later,'旧计划已被接续，请使用最新编号 '+str(old.get('successor') or (later and later[0])))
+        require(old['tasks'].keys()-old['done'].keys(),'旧计划已全部验收。新增工作用本轮 plan_id 登记，单步任务直接执行')
         require(not (set(old.get('_pending',{}))-set(old['started'])),'旧轮次有未确认的派工请求，请先核实')
         require(not (set(old['started'])-set(old.get('finished',{}))-set(old.get('failed',{}))-set(old['done'])),'仍有未结束派工，请先核实状态')
         entering=metrics(p).copy()
@@ -395,11 +408,11 @@ def mcp():
         r=dict(jsonrpc='2.0',id=q['id'])
         m=q['method']; a=q.get('params',{})
         if m=='initialize':
-            r['result']=dict(protocolVersion=a['protocolVersion'],capabilities={'tools':{}},serverInfo=dict(name='efficiency-context',version='4.1.0'))
+            r['result']=dict(protocolVersion=a['protocolVersion'],capabilities={'tools':{}},serverInfo=dict(name='efficiency-context',version=VERSION))
         elif m=='ping': r['result']={}
         elif m=='tools/list':
             r['result']={'tools':[dict(name=n,description=d,inputSchema=schemas[n]) for n,d in zip(schemas,[
-                '按依赖登记计划。无外派省略 launches。费用为 API 等价美元估算。','核对当前计划、用量和验收记录；避免重复查询','核实产物与检查证据后逐项核销','提交进度或试验。仅“追加预算”开头主动续额','按同目录计划 ID 接续并合并用量'])]}
+                '按依赖登记计划。默认只估算项目费用，省略 requests 和 tokens。无外派省略 launches。','核对当前计划、用量和验收记录；避免重复查询','核实产物与检查证据后逐项核销','提交进度或试验。仅“追加预算”开头主动续额','仅接续同目录未完成的计划并合并用量'])]}
         elif m=='tools/call':
             try: msg=json.dumps(transaction(call,a['name'],a['arguments']),ensure_ascii=False); err=False
             except Exception as e: msg=str(e); err=True
@@ -772,8 +785,8 @@ def stage_guard(h,p):
     tool=h['tool_name'];args=h.get('tool_input') or {}
     if tool=='write_stdin' and args.get('chars') in ('','\x03','\x04'):return
     if level>=100:
-        raise ValueError('预算用尽，交还已有进度' if p.get('_worker') or p.get('extended') else
-                         '预算用尽，仅可验收或凭新证据主动申请追加预算')
+        action='交还已有进度' if p.get('_worker') or p.get('extended') else '仅可验收或凭新证据主动申请追加预算'
+        raise ValueError(f'计划预算用尽（{budget_detail(p)}），{action}')
     if tool in ('apply_patch','Edit','Write','view_image','send_message','collaboration.send_message'):return
     cmd=args.get('command',args.get('cmd',''))
     if tool in ('Bash','exec_command','shell_command') and not is_cli(cmd):
@@ -781,7 +794,8 @@ def stage_guard(h,p):
         if not re.search(r'\b(curl|wget|ssh|scp|rsync|git\s+clone|npm\s+install|pip\w*\s+install)\b',cmd):
             if level<85 or re.search(r'(?:^|[/\s])(?:cat|stat|ls|wc|test|head|tail|shasum|file|diff|cp|mv|mkdir|printf|echo|tee|zip|tar|ffmpeg|ffprobe|sips|python[0-9.]*|node|pytest|make|swift|latexmk|xattr|plutil)\b',cmd):return
     if level<85 and p.get('_repair') and not (tool.endswith(('spawn_agent','followup_task')) or tool=='Agent' or is_cli(cmd)):return
-    raise ValueError('已进入交付段，只保存和核验已有成果' if level>=85 else '已进入修复复测段，优先本地检查，其他复测凭修复证据登记')
+    action='已进入交付段，只保存和核验已有成果' if level>=85 else '已进入修复复测段，优先本地检查，其他复测凭修复证据登记'
+    raise ValueError(f'{action}（{budget_detail(p)}）')
 def guard(h,p):
     a=h.get('tool_input') or {};tool=h['tool_name']
     cmd=a.get('command',a.get('cmd','')) if isinstance(a,dict) else ''
@@ -848,7 +862,8 @@ def guard(h,p):
     if level>p.get('_warn',0):
         p['_warn']=level
         tip='立即保存并核验、汇报，停止探索' if level>=85 else '先落盘，再修复复测，不再派工' if level>=70 else '核对进度，逐步保存已有成果'
-        messages.append(f'已达到预算 {level}%，'+tip)
+        detail=budget_detail(p)
+        messages.append(f'已达到预算 {level}%'+(f'（{detail}）' if detail else '')+'，'+tip)
     if p.get('_worker') and u['steps']==20:messages.append('仅余4步，先保存结果交还主会话，不要调用 checkpoint')
     if u['steps']-u['mark']==12:messages.append('请核对进展，及时提交阶段证据')
     if messages:return dict(hookSpecificOutput=dict(hookEventName='PreToolUse',additionalContext='。'.join(messages)))
@@ -871,8 +886,9 @@ def hook(h):
         elif p.get('mode')=='标准':msg+='标准任务只登记一个 main，写明目标、工作范围、验收与模型理由，结束时 complete_task 验收一次。'
         elif p['required']:msg+='完整任务，先登记计划。'+(ROOT/'SKILL.md').read_text().split('---',2)[-1]
         else:msg+='复杂任务先登记，简单任务直接做。'
+        if not p['tasks']:msg+='默认用项目费用预算，除非用户明确要求，否则不另设 requests 和 tokens 上限。'
         if not p['tasks'] and not p.get('_fresh') and (p.get('_continue') or (p.get('required') and previous_goal(p,h['prompt']))):
-            rows=db.execute("""SELECT id,json_extract(data,'$.goal') FROM plans WHERE id!=? AND json_extract(data,'$.cwd')=? AND json_extract(data,'$.goal') IS NOT NULL AND json_extract(data,'$.successor') IS NULL AND NOT EXISTS(SELECT 1 FROM plans newer WHERE json_extract(newer.data,'$.resumed_from')=plans.id) ORDER BY updated DESC LIMIT 3""",(k,cwd))
+            rows=pending_goals(cwd,3)
             candidates=[(x,y[:60]) for x,y in rows]
             if candidates:msg+='先核对同目录目标，相同则 resume_plan 接续 '+str(candidates)
         return dict(hookSpecificOutput=dict(hookEventName=event,additionalContext=msg))
@@ -938,7 +954,7 @@ def hook(h):
         if name=='plan_status':
             p.update(summary(p))
             p['phase']=phase(p)
-            p['hook_version']='4.1.0'
+            p['hook_version']=VERSION
         p['_checked']=name
         if name in ('register_plan','complete_task','resume_plan','checkpoint'):
             save(k,p)
