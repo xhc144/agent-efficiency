@@ -297,6 +297,7 @@ emit(item=dict(type='SubAgentActivity',kind='completed',agent_thread_id='kid'))
 shell('pwd')
 s=rpc('plan_status')
 assert s['costs']['a']['rework']==1 and s['spent_usd']==.14622 and s['reserved_usd']==0
+assert s['cost_audit']['rework']==1 and s['cost_audit']['main_usd']==0
 print('PASS USD pricing, cache, thresholds, cross-turn merging, no fixed default stop and child rework')
 
 # A long-lived legacy service acknowledges a resume but forgets meter and successor.
@@ -427,3 +428,63 @@ manage('resume_plan',previous=pending)
 s=manage('plan_status')
 assert s['spent_tokens']==23460 and s['budget_usd']==5 and s['phase']=='执行'
 print('PASS closed plans isolated, legacy preflight, optional count limits and unfinished work')
+
+# A high declared ceiling must not silence the independent main-cost review.
+start('长会话费用复核');plan(one,budget_usd=160)
+for j in range(152):emit(usage=dict(input_tokens=175000,cached_input_tokens=174000,output_tokens=800))
+warning=shell('pwd')
+assert '费用复核' in str(warning) and '缓存' in str(warning)
+assert not shell('pwd')
+r=manage('plan_status')
+a=r['cost_audit']
+assert a['main_usd']==r['spent_usd']==16.6592 and a['main_requests']==152
+assert not a['worker_usd'] and r['budget_usd']==160 and a['main_review_usd']<a['main_usd']
+prev=k;start('继续长会话复核');manage('resume_plan',previous=prev)
+assert not shell('pwd')
+start('费用超限审查');plan(one,budget_usd=.01)
+emit(usage=v1)
+try:shell('pwd')
+except ValueError as e:assert '费用复核' in str(e) and '主会话' in str(e)
+else:raise AssertionError('explicit project ceiling lost')
+assert manage('plan_status')['budget_usd']==.01
+print('PASS independent main spend review, cache attribution, no automatic budget increase and no repeated alerts')
+
+home=home/'dispatch';home.mkdir();(home/'data').write_text('verified first deliverable')
+parts=[dict(t,task_id=j,scope='part'+j,deliverable='file'+j) for j in 'abc']
+def dispatch(v):
+    return spawn(task_name=v['task_id'],message=json.dumps({key:v[key] for key in b}))
+def split_plan():
+    plan(*parts,dict(f,depends_on=list('abc')))
+start('分工前复核');split_plan()
+dispatch(parts[0]);dispatch(parts[1]);deny(dispatch,parts[2])
+p=g['load'](k)
+assert p['meter']['launches']==2 and set(p['costs'])=={'a','b'}
+assert p['budget_usd']==g['project_budget'](p,1,parts)
+(home/'review').write_text('prior work measured and accepted')
+deny(note,'review','派工复核 c 有实际先前交付记录')
+hook('PostToolUse',tool_name='spawn_agent',tool_input=dict(args,task_name='a',message=json.dumps({key:parts[0][key] for key in b})),tool_response={'agent_id':'first'})
+p=g['load'](k);g['external'](p,'a',v1);g['save'](k,p)
+emit(item=dict(type='SubAgentActivity',kind='completed',agent_thread_id='first'))
+shell('pwd');finish('a')
+deny(dispatch,parts[2])
+note('review','派工复核 c 第一项已验收，第三项范围独立且复用已核验结果')
+dispatch(parts[2])
+r=manage('plan_status')
+assert r['meter']['launches']==3 and r['cost_audit']['main_usd']==0
+assert r['cost_audit']['worker_usd']==r['spent_usd'] and r['reserved_usd']>0
+print('PASS two initial workers, receipts and evidence for expansion, cost split and reserved amounts')
+start('终端与子任务共用名额')
+terminal=dict(parts[0],owner='terminal',deliverable='result')
+plan(terminal,*parts[1:],dict(f,depends_on=list('abc')))
+shell('codex exec -p lean-worker -m gpt-6.2-sol -c model_reasoning_effort=low --json -o result "分析日志"')
+dispatch(parts[1]);deny(dispatch,parts[2])
+assert g['load'](k)['meter']['launches']==2
+start('返工复用名额')
+split_plan();dispatch(parts[0])
+p=g['load'](k);p['started']['a']='past';p['finished']={'a':'past'}
+g['external'](p,'a',v1);g['settle'](p,'a');g['save'](k,p)
+dispatch(parts[1])
+hook(tool_name='followup_task',tool_input={'target':'past'})
+assert g['load'](k)['meter']['launches']==2
+deny(dispatch,parts[2])
+print('PASS shared terminal and agent slots, rework uses a slot without a new launch')

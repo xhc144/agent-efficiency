@@ -134,7 +134,7 @@ def metrics(p):
     return p.setdefault('meter',dict(requests=0,tokens=0,launches=0,steps=0,mark=0))
 def status(p):
     result={k:v for k,v in p.items() if not k.startswith('_')}
-    result.update(version=VERSION,**summary(p))
+    result.update(version=VERSION,cost_audit=cost_audit(p),**summary(p))
     if p.get('budget'):
         result.update(spent_tokens=spent(p),phase=phase(p))
     return result
@@ -224,7 +224,7 @@ def validate_plan(p,a):
             require(tasks[j]==old,'已启动或完成项不能覆盖')
     if p.get('goal'):require(a['goal']==p['goal'],'原始目标不可改写')
     if not p.get('budget'):
-        n=len(tasks)
+        n=len(tasks)-len(workers)
         p['budget']={f:a[f] for f in ('requests','tokens') if f in a}
         p['budget']['launches']=a.get('launches',len(workers))
         p['budget_usd']=a.get('budget_usd') or project_budget(p,n,workers)
@@ -305,6 +305,7 @@ def call(name,a):
     require(p,'缺少本轮计划编号')
     p.setdefault('cwd',str(Path.cwd()))
     p.pop('_bridge',None)
+    p.pop('_preview_fee',None)
     if p.pop('_checked',None)!=name:admin(p,name,a)
     if name=='plan_status':
         save(k,p)
@@ -323,6 +324,7 @@ def call(name,a):
         for f in ('started','finished','failed'):
             if f in old:p[f]=old[f]
         p['_prior_workers']=list(p['started'])
+        p['_main_reviews']=old.get('_main_reviews',0)
         for f in ['tasks','goal','strategy','batch','notes','budget','budget_usd','local_trial','sample_limit','cloud_units','last_failure','_fail','extended','_warn','_roots','_seen_out','_reserves','_children','_family','external_tokens','estimated_tokens','costs','_followups','_admin','_cache','clean_reviews','_repair','mode']:
             if f in old:p[f]=old[f]
         p['meter']=metrics(old).copy()
@@ -348,6 +350,12 @@ def call(name,a):
         require(sig not in {v.get('sha256') for v in p['done'].values()},'不能重复使用已核销产物')
         notes=p.setdefault('notes',[])
         require(not any(n['hash']==sig for n in notes),'不能重复使用相同证据增加预算')
+        parts=a['progress'].split(maxsplit=2)
+        if parts[0]=='派工复核':
+            require(len(parts)==3 and useful(parts[2]),'写明派工复核 任务ID 复核依据和增派理由')
+            i=parts[1]
+            require(i in p['tasks'] and p['tasks'][i]['owner']!='main' and i not in p.get('costs',{}),'只复核尚未启动的外派任务')
+            require(metrics(p)['launches']>=2 and reviewed_jobs(p)>=metrics(p)['launches']-1,'先验收已有派工并核对实际费用')
         notes.append(dict(progress=a['progress'],next_step=a['next_step'],proof=a['proof'],hash=sig))
         if a['progress'].startswith('本地试验') and not a['proof'].startswith('text:'):
             sample=json.loads((Path(p['cwd'])/Path(a['proof']).expanduser()).read_text())
@@ -500,13 +508,38 @@ def charge(p,r,i=None):
         c['used_usd']=(money(c.get('used_usd',0))+sum(parts.values()))/UNIT
         c['hold']=max(0,c.get('hold',0)-sum(parts.values()))
         c['peak_input']=max(n,c.get('peak_input',0))
+def main_unit(p,context=60000):
+    return sum(price(dict(input_tokens=context,cached_input_tokens=context-2000,output_tokens=1000),
+                     p.get('main_model'),p.get('_tier')).values())
 def project_budget(p,n,workers):
-    # Scale the default with expected main work and whole-job forecasts, not a fixed token stop.
-    context=max(60000,p.get('last_input',0))
-    per=sum(price(dict(input_tokens=context,cached_input_tokens=context-2000,output_tokens=1000),
-                  p.get('main_model'),p.get('_tier')).values())
-    base=(24+12*n)*per+sum(estimate(t,True) for t in workers)
+    # Worker forecasts already include their own execution. Count only main tasks here.
+    base=(24+12*n)*main_unit(p,max(60000,p.get('last_input',0)))+sum(estimate(t,True) for t in workers)
     return math.ceil((total(p)+base)*100/(UNIT*.70))/100
+def cost_audit(p):
+    jobs=p.get('costs',{}).values()
+    workers=sum(money(c.get('used_usd',0)) for c in jobs)
+    own=max(0,total(p)-workers)
+    calls=max(0,metrics(p)['requests']-sum(c.get('requests',0) for c in jobs))
+    # One normal main task's execution estimate, independent of declared budget and task splitting.
+    review=36*main_unit(p)
+    return dict(main_usd=own/UNIT,main_requests=calls,worker_usd=workers/UNIT,
+                main_review_usd=review/UNIT,intervals=own//review,
+                rework=sum(c.get('rework',0) for c in jobs))
+def review_text(p,a):
+    fees=p.get('_money',{})
+    if not total(p):
+        return f"费用复核显示，尚无可核算费用，外派 {metrics(p)['launches']} 次，预留 ${reserved(p)/UNIT:.6g}。先核对回执。"
+    key=max(fees,key=fees.get)
+    label,action={'cached':('缓存读取','合并调用，缩短上下文，避免反复回读'),
+                  'input':('新输入','缩小读取范围，先在本地筛选'),
+                  'output':('输出','只回传结论和产物位置'),
+                  'writes':('缓存写入','复用已有上下文')}[key]
+    if unpriced(p):action='先核实未结算的派工费用'
+    elif a['worker_usd']>a['main_usd']:action='核对外派交付和返工，复用已有成果'
+    elif any(n>=2 for n in p.get('_fail',{}).values()):action='核查重复失败，换方法后再试'
+    return (f"费用复核显示，主会话 {a['main_requests']} 次 ${a['main_usd']:.6g}，最近输入 {p.get('last_input',0)}，"
+            f"外派 {metrics(p)['launches']} 次 ${a['worker_usd']:.6g}，返工 {a['rework']} 次，"
+            f"预留 ${reserved(p)/UNIT:.6g}。项目最大费用项为{label} ${fees.get(key,0)/UNIT:.6g}。{action}。")
 def kind(t):
     for name,pattern in [('review','审查|审计|复核|review'),('code','代码|修复|实现|开发|重构|调试'),('research','调研|查证|检索|研究')]:
         if re.search(pattern,t['objective'],re.I):return name
@@ -536,10 +569,19 @@ def hold(p,i,amount):
     else:r.pop(i,None)
     p['estimated_tokens']=p.get('estimated_tokens',0)+delta
     metrics(p)['tokens']+=delta
+def reviewed_jobs(p):
+    return sum(1 for j,c in p.get('costs',{}).items() if j in p['done'] and c.get('settled') and c.get('used_usd'))
 def reserve_cost(p,i,rework=False):
     t=p['tasks'][i]; u=metrics(p); b=p['budget']
     amount=estimate(t);fee=estimate(t,True)
     if rework:amount=math.ceil(amount/2);fee=math.ceil(fee/2)
+    jobs=p.get('costs',{})
+    if sum(not c.get('settled') for j,c in jobs.items() if j!=i)>=2:
+        raise ValueError('已有两项外派在途或未结清，先收取结果。'+review_text(p,cost_audit(p)))
+    if not rework and u['launches']>=2:
+        checked=any(n.get('progress','').split(maxsplit=2)[:2]==['派工复核',i] for n in p.get('notes',[]))
+        if not checked or reviewed_jobs(p)<u['launches']-1:
+            raise ValueError(review_text(p,cost_audit(p))+f'新增外派预计 ${fee/UNIT:.6g}。先验收已有成果，确有必要再 checkpoint 派工复核 {i} 增派理由')
     other=sum(1 for j in p.get('_reserves',{}) if j!=i)
     require(('tokens' not in b or u['tokens']+amount<=b['tokens']*.70)
             and ('requests' not in b or u['requests']+6*(1+other)<=b['requests']*.70)
@@ -786,7 +828,7 @@ def stage_guard(h,p):
     if tool=='write_stdin' and args.get('chars') in ('','\x03','\x04'):return
     if level>=100:
         action='交还已有进度' if p.get('_worker') or p.get('extended') else '仅可验收或凭新证据主动申请追加预算'
-        raise ValueError(f'计划预算用尽（{budget_detail(p)}），{action}')
+        raise ValueError(f'计划预算用尽（{budget_detail(p)}），{action}。'+review_text(p,cost_audit(p)))
     if tool in ('apply_patch','Edit','Write','view_image','send_message','collaboration.send_message'):return
     cmd=args.get('command',args.get('cmd',''))
     if tool in ('Bash','exec_command','shell_command') and not is_cli(cmd):
@@ -795,7 +837,7 @@ def stage_guard(h,p):
             if level<85 or re.search(r'(?:^|[/\s])(?:cat|stat|ls|wc|test|head|tail|shasum|file|diff|cp|mv|mkdir|printf|echo|tee|zip|tar|ffmpeg|ffprobe|sips|python[0-9.]*|node|pytest|make|swift|latexmk|xattr|plutil)\b',cmd):return
     if level<85 and p.get('_repair') and not (tool.endswith(('spawn_agent','followup_task')) or tool=='Agent' or is_cli(cmd)):return
     action='已进入交付段，只保存和核验已有成果' if level>=85 else '已进入修复复测段，优先本地检查，其他复测凭修复证据登记'
-    raise ValueError(f'{action}（{budget_detail(p)}）')
+    raise ValueError(f'{action}（{budget_detail(p)}）。'+review_text(p,cost_audit(p)))
 def guard(h,p):
     a=h.get('tool_input') or {};tool=h['tool_name']
     cmd=a.get('command',a.get('cmd','')) if isinstance(a,dict) else ''
@@ -859,6 +901,11 @@ def guard(h,p):
             reads[tag]=reads.get(tag,0)+1
     u['steps']+=1
     level=max(meter(p),p.get('_parent_level',0))
+    if not p.get('_worker'):
+        audit=cost_audit(p)
+        if audit['intervals']>p.get('_main_reviews',0) or (level>=70 and level>p.get('_warn',0)):
+            p['_main_reviews']=audit['intervals']
+            messages.append(review_text(p,audit))
     if level>p.get('_warn',0):
         p['_warn']=level
         tip='立即保存并核验、汇报，停止探索' if level>=85 else '先落盘，再修复复测，不再派工' if level>=70 else '核对进度，逐步保存已有成果'
@@ -892,6 +939,11 @@ def hook(h):
             candidates=[(x,y[:60]) for x,y in rows]
             if candidates:msg+='先核对同目录目标，相同则 resume_plan 接续 '+str(candidates)
         return dict(hookSpecificOutput=dict(hookEventName=event,additionalContext=msg))
+    # v4.1 servers discard _bridge, but preserve unrelated fields. Restore only a matching receipt.
+    preview_fee=p.pop('_preview_fee',None)
+    if preview_fee and p.get('goal')==preview_fee[0]:p['budget_usd']=preview_fee[1]
+    if p.get('resumed_from') and '_main_reviews' not in p:
+        p['_main_reviews']=load(p['resumed_from']).get('_main_reviews',0)
     # Reconcile only a committed receipt from a still-running legacy stdio server.
     bridge=p.pop('_bridge',None)
     p.pop('_checked',None)
@@ -953,6 +1005,7 @@ def hook(h):
         admin(p,name,a)
         if name=='plan_status':
             p.update(summary(p))
+            p['cost_audit']=cost_audit(p)
             p['phase']=phase(p)
             p['hook_version']=VERSION
         p['_checked']=name
@@ -968,6 +1021,8 @@ def hook(h):
                     p.setdefault('_preview',{})[i]=preview['done'][i]
                 elif name=='register_plan':
                     p['_preview_budget']=preview['budget']
+                    if not p['tasks'] and any(t['owner']!='main' for t in a['tasks']) and 'budget_usd' not in a:
+                        p['_preview_fee']=[a['goal'],preview['budget_usd']]
                     p['_bridge']=dict(goal=a['goal'],fields={f:preview[f] for f in ('budget','mode','batch','budget_usd') if f in preview})
                 elif name=='resume_plan':
                     p['_bridge']=dict(previous=a['previous'],fields=preview)
