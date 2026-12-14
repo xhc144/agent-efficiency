@@ -488,3 +488,57 @@ hook(tool_name='followup_task',tool_input={'target':'past'})
 assert g['load'](k)['meter']['launches']==2
 deny(dispatch,parts[2])
 print('PASS shared terminal and agent slots, rework uses a slot without a new launch')
+
+# Separate high main spend from worker charges. The first crossing changes the very next action.
+home=home/'adapt';home.mkdir()
+big=home/'large.log';big.write_text('BEGIN\n'+'工作记录\n'*12000+'END\n')
+start('低成本读取');plan(one,budget_usd=160)
+assert not shell('cat large.log') and not shell('cat large.log')
+start('自动节省');plan(one,budget_usd=160)
+def burst(n):
+    for _ in range(n):emit(usage=dict(input_tokens=180000,cached_input_tokens=179000,output_tokens=500))
+burst(30)
+out=shell('cat large.log')['hookSpecificOutput']
+assert out['permissionDecision']=='allow' and '费用复核' in out['additionalContext']
+preview=subprocess.check_output(out['updatedInput']['command'],shell=True,cwd=home,text=True)
+assert 'BEGIN' in preview and 'END' in preview and '预览' in preview and len(preview.encode())<7000
+deny(shell,'/bin/cat ./large.log')
+assert not shell('cat -- large.log')
+other=home/'otherdir';other.mkdir();(other/'large.log').write_text('separate input')
+assert not hook(tool_name='exec_command',tool_input=dict(cmd='cat large.log',workdir=str(other)))
+(home/'AGENTS.md').write_text('instruction\n'*2000)
+assert not shell('cat AGENTS.md')
+(home/'large file.log').write_bytes(big.read_bytes())
+assert 'updatedInput' in str(hook(tool_name='exec_command',tool_input=dict(cmd='cat "large file.log"')))
+for cmd in ('cat large.log > out','cat large.log | wc -c','cat large.log; echo ok','cat "$HOME/large.log"','cat large.log other','cat large.log\ntrue'):
+    assert 'updatedInput' not in str(shell(cmd))
+big.write_text('shorter')
+assert 'updatedInput' not in str(shell('cat large.log'))
+for j in range(2):
+    shell('build-bad');emit(item=dict(type='CommandExecution',command=['sh','-c','build-bad'],exit_code=1))
+deny(shell,'build-bad');shell('build-fixed')
+assert manage('plan_status')['cost_audit']['strategy']=='economy'
+burst(16)
+deny(hook,tool_name='web_search',tool_input={})
+assert manage('plan_status')['cost_audit']['strategy']=='verify'
+deny(hook,tool_name='mcp__example__explore',tool_input={})
+deny(shell,'curl https://example.invalid')
+assert 'permissionDecision' not in hook(tool_name='apply_patch',tool_input={}).get('hookSpecificOutput',{})
+hook(tool_name='write_stdin',tool_input=dict(chars=''))
+pending=k
+start('继续高成本核验');manage('resume_plan',previous=pending)
+deny(hook,tool_name='web_search',tool_input={})
+deny(note,'missing','恢复之前需要新的证据文件')
+deny(hook,tool_name='web_search',tool_input={})
+note('large.log','已缩短输入，现有结果核对完成')
+assert manage('plan_status')['cost_audit']['strategy']=='economy'
+hook(tool_name='web_search',tool_input={})
+assert g['load'](k)['budget_usd']==160
+print('PASS automatic read reduction, changed inputs, retry limits and evidence-based recovery across turns')
+start('高成本并行');split_plan();burst(30);dispatch(parts[0])
+deny(dispatch,parts[1]);assert g['load'](k)['meter']['launches']==1
+burst(16)
+deny(dispatch,parts[1])
+p=g['load'](k)
+assert list(p['costs'])==['a'] and p['budget']['launches']==3
+print('PASS main-spend control tightens dispatch without rewriting the project ceiling')

@@ -134,7 +134,8 @@ def metrics(p):
     return p.setdefault('meter',dict(requests=0,tokens=0,launches=0,steps=0,mark=0))
 def status(p):
     result={k:v for k,v in p.items() if not k.startswith('_')}
-    result.update(version=VERSION,cost_audit=cost_audit(p),**summary(p))
+    audit=cost_audit(p)
+    result.update(version=VERSION,cost_audit=audit,cost_strategy=audit['strategy'],**summary(p))
     if p.get('budget'):
         result.update(spent_tokens=spent(p),phase=phase(p))
     return result
@@ -283,7 +284,7 @@ def admin(p,name,a):
     progress=a.get('progress','')
     if name=='checkpoint' and progress.startswith(('追加预算','重新验收','接管 ')):return
     x=p.setdefault('_admin',{})
-    if name=='checkpoint' and meter(p)<100 and metrics(p)['steps']-metrics(p)['mark']>=12:return
+    if name=='checkpoint' and meter(p)<100 and (metrics(p)['steps']-metrics(p)['mark']>=12 or cost_audit(p)['strategy']=='verify'):return
     if name=='plan_status':
         if p.pop('_resume_view',False):return
         stamp=[metrics(p)['steps'],len(p.get('done',{})),len(p.get('notes',[])),len(p.get('finished',{}))]
@@ -325,6 +326,8 @@ def call(name,a):
             if f in old:p[f]=old[f]
         p['_prior_workers']=list(p['started'])
         p['_main_reviews']=old.get('_main_reviews',0)
+        p['_strategy']=old.get('_strategy')
+        p['_cost_progress']=old.get('_cost_progress',[0,0])
         for f in ['tasks','goal','strategy','batch','notes','budget','budget_usd','local_trial','sample_limit','cloud_units','last_failure','_fail','extended','_warn','_roots','_seen_out','_reserves','_children','_family','external_tokens','estimated_tokens','costs','_followups','_admin','_cache','clean_reviews','_repair','mode']:
             if f in old:p[f]=old[f]
         p['meter']=metrics(old).copy()
@@ -406,6 +409,7 @@ def call(name,a):
             p.get('_admin',{}).pop('last_read',None)
             p.get('_admin',{}).pop('last_note',None)
     else:verify(p,a['task_id'],a)
+    if name in ('complete_task','checkpoint'):record_progress(p)
     save(k,p)
     return {'remaining':[i for i in p['tasks'] if i not in p['done']],'budget':p.get('budget'),'meter':metrics(p),**summary(p)}
 
@@ -515,15 +519,29 @@ def project_budget(p,n,workers):
     # Worker forecasts already include their own execution. Count only main tasks here.
     base=(24+12*n)*main_unit(p,max(60000,p.get('last_input',0)))+sum(estimate(t,True) for t in workers)
     return math.ceil((total(p)+base)*100/(UNIT*.70))/100
+def worker_spend(p):
+    return sum(money(c.get('used_usd',0)) for c in p.get('costs',{}).values())
+def record_progress(p):
+    # Count committed receipts only. Re-registration and status reads earn no progress.
+    count=len(p.get('done',{}))+len(p.get('notes',[]))
+    if count>p.get('_cost_progress',[0])[0]:
+        p['_cost_progress']=[count,max(0,total(p)-worker_spend(p))]
 def cost_audit(p):
     jobs=p.get('costs',{}).values()
-    workers=sum(money(c.get('used_usd',0)) for c in jobs)
+    workers=worker_spend(p)
     own=max(0,total(p)-workers)
     calls=max(0,metrics(p)['requests']-sum(c.get('requests',0) for c in jobs))
     # One normal main task's execution estimate, independent of declared budget and task splitting.
     review=36*main_unit(p)
+    anchor=max(review,p.get('_cost_progress',[0,0])[1])
+    strategy='normal'
+    if own>=review and not p.get('_worker'):
+        strategy='economy'
+        if p.get('tasks',{}).keys()-p.get('done',{}).keys() and own-anchor>=review//2:
+            strategy='verify'
     return dict(main_usd=own/UNIT,main_requests=calls,worker_usd=workers/UNIT,
-                main_review_usd=review/UNIT,intervals=own//review,
+                main_review_usd=review/UNIT,intervals=own//review,strategy=strategy,
+                verify_at_usd=(anchor+review//2)/UNIT,
                 rework=sum(c.get('rework',0) for c in jobs))
 def review_text(p,a):
     fees=p.get('_money',{})
@@ -573,11 +591,14 @@ def reviewed_jobs(p):
     return sum(1 for j,c in p.get('costs',{}).items() if j in p['done'] and c.get('settled') and c.get('used_usd'))
 def reserve_cost(p,i,rework=False):
     t=p['tasks'][i]; u=metrics(p); b=p['budget']
+    strategy=cost_audit(p)['strategy']
+    require(strategy!='verify','先核对现有成果，以新文件提交进度或验收后再派工')
+    jobs=p.get('costs',{})
+    slots=1 if strategy=='economy' else 2
+    if sum(not c.get('settled') for j,c in jobs.items() if j!=i)>=slots:
+        raise ValueError(f'已有 {slots} 项外派在途或未结清，先收取结果。'+review_text(p,cost_audit(p)))
     amount=estimate(t);fee=estimate(t,True)
     if rework:amount=math.ceil(amount/2);fee=math.ceil(fee/2)
-    jobs=p.get('costs',{})
-    if sum(not c.get('settled') for j,c in jobs.items() if j!=i)>=2:
-        raise ValueError('已有两项外派在途或未结清，先收取结果。'+review_text(p,cost_audit(p)))
     if not rework and u['launches']>=2:
         checked=any(n.get('progress','').split(maxsplit=2)[:2]==['派工复核',i] for n in p.get('notes',[]))
         if not checked or reviewed_jobs(p)<u['launches']-1:
@@ -838,6 +859,36 @@ def stage_guard(h,p):
     if level<85 and p.get('_repair') and not (tool.endswith(('spawn_agent','followup_task')) or tool=='Agent' or is_cli(cmd)):return
     action='已进入交付段，只保存和核验已有成果' if level>=85 else '已进入修复复测段，优先本地检查，其他复测凭修复证据登记'
     raise ValueError(f'{action}（{budget_detail(p)}）。'+review_text(p,cost_audit(p)))
+def inspection(h,cmd):
+    # Only a standalone literal inspection. Leave explicit full reads, shell syntax and data flows intact.
+    if h['tool_name'] not in ('Bash','exec_command','shell_command'):return
+    m=re.fullmatch(r"""[ \t]*(?:/bin/)?cat[ \t]+([\w./+-]+|'[\w./ +\-]+'|"[\w./ +\-]+")[ \t]*""",cmd)
+    if not m:return
+    arg=m[1].strip("'\"")
+    if arg.startswith('-') or h['tool_input'].get('tty'):return
+    a=h['tool_input']
+    src=Path(h.get('cwd') or os.getcwd())/(a.get('workdir') or a.get('cwd') or '.')/arg
+    try:
+        if src.is_symlink() or not src.is_file():return
+        return arg,src.resolve(),src.stat()
+    except (OSError,RuntimeError):return
+
+def preview_read(a,arg,src,st):
+    if st.st_size<=16384 or src.name.upper() in ('AGENTS.MD','SKILL.MD') or src.suffix.lower() not in (
+            '.log','.txt','.md','.py','.ts','.js','.rs','.go','.java','.swift','.css','.html'):return
+    code="""import os,sys
+with open(sys.argv[1],'rb') as f:
+    size=os.fstat(f.fileno()).st_size
+    if size<=16384:sys.stdout.buffer.write(f.read(16384))
+    else:
+        print(f'[首尾预览，原文件 {size} 字节。按行定位或用 cat -- 文件名 读取全文]')
+        print(f.read(4096).decode('utf-8','ignore'))
+        print('[中间省略]')
+        f.seek(-2048,2)
+        print(f.read(2048).decode('utf-8','ignore'))"""
+    key='command' if 'command' in a else 'cmd'
+    return dict(a,**{key:shlex.join([sys.executable,'-I','-S','-c',code,arg])})
+
 def guard(h,p):
     a=h.get('tool_input') or {};tool=h['tool_name']
     cmd=a.get('command',a.get('cmd','')) if isinstance(a,dict) else ''
@@ -847,6 +898,13 @@ def guard(h,p):
     require(not p.get('successor'),'请在已接续的会话继续')
     if tool=='write_stdin' and a.get('chars') in ('','\x03','\x04'):return {}
     if h['hook_event_name']=='PreToolUse':stage_guard(h,p)
+    audit=cost_audit(p)
+    economy=audit['strategy']!='normal'
+    if audit['strategy']=='verify' and h['hook_event_name']=='PreToolUse':
+        local=tool in ('Bash','exec_command','shell_command') and not terminal and not re.search(
+            r'\b(curl|wget|ssh|scp|rsync|git\s+(clone|fetch|pull)|npm\s+install|pip\w*\s+install)\b',cmd)
+        require(local or tool in ('apply_patch','Edit','Write','view_image','send_message','collaboration.send_message'),
+                '复核后主会话费用继续增长，尚无新证据。已暂停外部探索和增派。先本地保存、测试，再用新文件 checkpoint 或 complete_task 验收，自动恢复。')
     if tool.endswith('followup_task') or tool in ('send_message','collaboration.send_message'):
         target=a.get('target','').split('/')[-1]
         target=next((k for k,v in p['started'].items() if v==target),target)
@@ -880,7 +938,7 @@ def guard(h,p):
             return {}
         reserve(p,i)
     if terminal:cli(cmd,p)
-    messages=[]
+    messages=[];updated=None
     if cmd:
         k=digest(cmd)
         root=p.get('_roots',{}).get(family(cmd),{})
@@ -888,24 +946,30 @@ def guard(h,p):
             require(root['n']<3,'同类工具连续三次相同错误，先处理根因并提交修复证据')
             if root['n']==2:messages.append('连续两次同根因，请先修复依赖')
         failures=p.get('_fail',{}).get(k,0)
-        require(failures<3,'相同命令已经失败三次，请改变方法')
+        require(failures<(2 if economy else 3),'相同命令已连续失败，请改变方法或先修复根因')
         if failures==2:messages.append('同一错误两次，请分析原因并调整方法')
         if re.match(r'^\s*(?:/[\w./-]+/)?(cat|head|tail|sed -n|rg|grep|find|ls|wc|du)\s',cmd):
             reads=p.setdefault('_reads',{})
-            parts=tokens_of(cmd)
-            if len(parts)==2 and Path(parts[0]).name=='cat' and not parts[1].startswith('-'):
-                try:k=digest('cat '+str((Path(p['cwd'])/Path(parts[1]).expanduser()).resolve()))
-                except (OSError,RuntimeError,ValueError):pass
-            tag=str(u['mark'])+k+fingerprint(cmd,p)
+            plain=inspection(h,cmd)
+            if plain:
+                arg,src,st=plain
+                tag=digest(str((u['mark'],str(src),st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)))
+                if economy:
+                    require(not reads.get(tag),'文件未改变，复用上次结果，或改用 sed / rg 定位所需片段')
+                    updated=preview_read(a,arg,src,st)
+            else:tag=str(u['mark'])+k+fingerprint(cmd,p)
             require(reads.get(tag,0)<3,'相同读取已达三次，复用已有结果或缩小读取范围')
             reads[tag]=reads.get(tag,0)+1
     u['steps']+=1
     level=max(meter(p),p.get('_parent_level',0))
     if not p.get('_worker'):
-        audit=cost_audit(p)
         if audit['intervals']>p.get('_main_reviews',0) or (level>=70 and level>p.get('_warn',0)):
             p['_main_reviews']=audit['intervals']
             messages.append(review_text(p,audit))
+        if economy and p.get('_strategy')!=audit['strategy']:
+            messages.append('已转本地核验，提交新证据后恢复精简执行' if audit['strategy']=='verify' else
+                            '已转精简执行。大文件只预览首尾，合并工具调用，最多一项外派在途')
+        p['_strategy']=audit['strategy']
     if level>p.get('_warn',0):
         p['_warn']=level
         tip='立即保存并核验、汇报，停止探索' if level>=85 else '先落盘，再修复复测，不再派工' if level>=70 else '核对进度，逐步保存已有成果'
@@ -913,7 +977,11 @@ def guard(h,p):
         messages.append(f'已达到预算 {level}%'+(f'（{detail}）' if detail else '')+'，'+tip)
     if p.get('_worker') and u['steps']==20:messages.append('仅余4步，先保存结果交还主会话，不要调用 checkpoint')
     if u['steps']-u['mark']==12:messages.append('请核对进展，及时提交阶段证据')
-    if messages:return dict(hookSpecificOutput=dict(hookEventName='PreToolUse',additionalContext='。'.join(messages)))
+    if messages or updated:
+        result=dict(hookEventName='PreToolUse')
+        if messages:result['additionalContext']='。'.join(m.rstrip('。') for m in messages)
+        if updated:result.update(permissionDecision='allow',updatedInput=updated)
+        return dict(hookSpecificOutput=result)
     return {}
 
 def hook(h):
@@ -942,8 +1010,11 @@ def hook(h):
     # v4.1 servers discard _bridge, but preserve unrelated fields. Restore only a matching receipt.
     preview_fee=p.pop('_preview_fee',None)
     if preview_fee and p.get('goal')==preview_fee[0]:p['budget_usd']=preview_fee[1]
-    if p.get('resumed_from') and '_main_reviews' not in p:
-        p['_main_reviews']=load(p['resumed_from']).get('_main_reviews',0)
+    if p.get('resumed_from') and '_cost_progress' not in p:
+        prev=load(p['resumed_from'])
+        p.setdefault('_main_reviews',prev.get('_main_reviews',0))
+        p['_cost_progress']=prev.get('_cost_progress',[0,0])
+        p['_strategy']=prev.get('_strategy')
     # Reconcile only a committed receipt from a still-running legacy stdio server.
     bridge=p.pop('_bridge',None)
     p.pop('_checked',None)
@@ -966,6 +1037,7 @@ def hook(h):
             d['sha256']=pre['sha256']
             metrics(p)['mark']=metrics(p)['steps']
         if i in p.get('costs',{}):p['costs'][i]['accepted']=True
+    record_progress(p)  # Handle receipts from an already connected older MCP before new usage.
     if event=='Stop' and (p.get('_worker') or p.get('successor')):return {}
     if event=='Stop':
         if p and p.get('tasks'):
@@ -1006,6 +1078,7 @@ def hook(h):
         if name=='plan_status':
             p.update(summary(p))
             p['cost_audit']=cost_audit(p)
+            p['cost_strategy']=p['cost_audit']['strategy']  # v4.2 servers recalculate cost_audit without the strategy
             p['phase']=phase(p)
             p['hook_version']=VERSION
         p['_checked']=name
