@@ -542,3 +542,57 @@ deny(dispatch,parts[1])
 p=g['load'](k)
 assert list(p['costs'])==['a'] and p['budget']['launches']==3
 print('PASS main-spend control tightens dispatch without rewriting the project ceiling')
+
+# Use a real hook process. Only the UI warning goes to the user, never plan text or file paths.
+def notice_event(tool='Bash',**args):
+    event=dict(session_id='qa',turn_id=turn,cwd=str(home),transcript_path=str(log),hook_event_name='PreToolUse',
+               tool_name=tool,tool_input=args or dict(command='pwd'))
+    return json.loads(subprocess.check_output([sys.executable,'-B',root/'gate.py','hook'],input=json.dumps(event),text=True))
+start('主动费用提醒');plan(one,budget_usd=160)
+burst(23)
+near=notice_event()
+assert '接近' in near['systemMessage'] and '用户' in near['hookSpecificOutput']['additionalContext']
+assert 'systemMessage' not in notice_event()
+burst(7)
+big.write_text('content\n'*4000)
+early=notice_event(command='cat large.log')
+assert '精简执行' in early['systemMessage'] and 'updatedInput' in early['hookSpecificOutput']
+assert str(home) not in early['systemMessage'] and 'large.log' not in early['systemMessage']
+prev=k;start('继续主动费用提醒');manage('resume_plan',previous=prev)
+assert 'systemMessage' not in notice_event()
+burst(16)
+blocked=notice_event('web_search',query='sensitive-query')
+assert blocked['hookSpecificOutput']['permissionDecision']=='deny'
+assert '暂停' in blocked['systemMessage'] and 'sensitive-query' not in blocked['systemMessage']
+assert 'systemMessage' not in notice_event('web_search',query='other')
+assert 'systemMessage' not in notice_event()
+assert g['load'](k)['meter']['requests']==46
+note('large.log','本地核对实际文件并确认变更')
+assert '恢复' in notice_event()['systemMessage']
+assert 'systemMessage' not in notice_event()
+finish('final','large.log')
+assert not hook('Stop')
+print('PASS proactive UI warnings: early, economy, rejected call, dedup, recovery and resume')
+start('预算直接耗尽');plan(one,budget_usd=.01)
+emit(usage=v1)
+blocked=notice_event()
+assert '上限' in blocked['systemMessage'] and blocked['hookSpecificOutput']['permissionDecision']=='deny'
+assert 'systemMessage' not in notice_event()
+assert not g['metrics'](g['load'](k))['steps'] and not g['load'](k).get('extended')
+print('PASS first denied call alerts once, no side effects or extra budget')
+start('并发限制提醒');split_plan();dispatch(parts[0]);dispatch(parts[1])
+third=parts[2]
+def blocked_worker(_):
+    return notice_event('spawn_agent',**dict(args,task_name=third['task_id'],message=json.dumps({key:third[key] for key in b})))
+with ThreadPoolExecutor(max_workers=3) as pool:results=list(pool.map(blocked_worker,range(3)))
+assert all(r['hookSpecificOutput']['permissionDecision']=='deny' for r in results)
+assert sum('额外派工' in r.get('systemMessage','') for r in results)==1
+assert g['load'](k)['meter']['launches']==2 and set(g['load'](k)['costs'])=={'a','b'}
+start('费用提醒档位');plan(one,budget_usd=1)
+for amount,step in [(87500,'修复复测'),(12500,''),(6250,'保存与核验'),(18750,'上限')]:
+    emit(usage=dict(input_tokens=amount))
+    r=notice_event(command='pytest')
+    assert (step in r['systemMessage']) if step else 'systemMessage' not in r
+p=g['load'](k);p['_worker']=True;p.pop('_notice',None)
+out={};g['notice'](p,out,'PreToolUse',True);assert not out
+print('PASS concurrent dispatch warning is emitted once, budget stages coalesce, child alerts suppressed')

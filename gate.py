@@ -327,6 +327,7 @@ def call(name,a):
         p['_prior_workers']=list(p['started'])
         p['_main_reviews']=old.get('_main_reviews',0)
         p['_strategy']=old.get('_strategy')
+        if '_notice' in old:p['_notice']=old['_notice']
         p['_cost_progress']=old.get('_cost_progress',[0,0])
         for f in ['tasks','goal','strategy','batch','notes','budget','budget_usd','local_trial','sample_limit','cloud_units','last_failure','_fail','extended','_warn','_roots','_seen_out','_reserves','_children','_family','external_tokens','estimated_tokens','costs','_followups','_admin','_cache','clean_reviews','_repair','mode']:
             if f in old:p[f]=old[f]
@@ -558,6 +559,42 @@ def review_text(p,a):
     return (f"费用复核显示，主会话 {a['main_requests']} 次 ${a['main_usd']:.6g}，最近输入 {p.get('last_input',0)}，"
             f"外派 {metrics(p)['launches']} 次 ${a['worker_usd']:.6g}，返工 {a['rework']} 次，"
             f"预留 ${reserved(p)/UNIT:.6g}。项目最大费用项为{label} ${fees.get(key,0)/UNIT:.6g}。{action}。")
+class DispatchLimit(ValueError):pass
+
+def notice(p,out,event,dispatch=False):
+    if p.get('_worker') or p.get('successor') or not (p.get('tasks',{}).keys()-p.get('done',{}).keys()):return
+    default=['normal',0,False]
+    if '_notice' not in p and p.get('resumed_from'):
+        p['_notice']=load(p['resumed_from']).get('_notice',default)
+    last,previous,sent=p.get('_notice',default)
+    a=cost_audit(p)
+    mode=a['strategy']
+    if mode=='normal' and a['main_usd']>=.8*a['main_review_usd']:mode='near'
+    level=meter(p)
+    band=next((n for n in (100,85,70) if level>=n),0)
+    parts=[]
+    if band>previous:
+        action={70:'已进入修复复测阶段',85:'已转为保存与核验',100:'已达计划上限，暂停新增操作'}[band]
+        parts.append(f'{action}（{budget_detail(p)}）')
+    if mode!=last and band<100:
+        if mode=='near' and not band:
+            parts.append(f"主会话估算 ${a['main_usd']:.2f}，接近 ${a['main_review_usd']:.2f} 复核线，届时自动减少回读和派工")
+        elif mode=='economy':
+            action='已有新成果，已恢复精简执行' if last=='verify' else f"达到 ${a['main_review_usd']:.2f} 复核线，已切换到精简执行，减少大文件回读，新增外派并发降至一项"
+            parts.append(f"主会话估算 ${a['main_usd']:.2f}，{action}")
+        elif mode=='verify':
+            parts.append(f"主会话估算 ${a['main_usd']:.2f}，费用继续增长但暂无新成果，已暂停外部探索和增派，先做本地核验")
+    if dispatch and not sent:
+        parts.append(f"已拦下额外派工，先核对已有成果。外派累计 {metrics(p)['launches']} 次，估算 ${a['worker_usd']:.2f}")
+    p['_notice']=[mode,band,sent or dispatch]
+    if not parts:return
+    msg='。'.join(parts)+'。'
+    out['systemMessage']=msg
+    if event=='PreToolUse':
+        info=out.setdefault('hookSpecificOutput',dict(hookEventName=event))
+        field='permissionDecisionReason' if info.get('permissionDecision')=='deny' else 'additionalContext'
+        info[field]=(info.get(field,'')+'\n请立即在当前对话中用一句话主动提醒用户，同一变化只说一次。'+msg).strip()
+
 def kind(t):
     for name,pattern in [('review','审查|审计|复核|review'),('code','代码|修复|实现|开发|重构|调试'),('research','调研|查证|检索|研究')]:
         if re.search(pattern,t['objective'],re.I):return name
@@ -596,13 +633,13 @@ def reserve_cost(p,i,rework=False):
     jobs=p.get('costs',{})
     slots=1 if strategy=='economy' else 2
     if sum(not c.get('settled') for j,c in jobs.items() if j!=i)>=slots:
-        raise ValueError(f'已有 {slots} 项外派在途或未结清，先收取结果。'+review_text(p,cost_audit(p)))
+        raise DispatchLimit(f'已有 {slots} 项外派在途或未结清，先收取结果。'+review_text(p,cost_audit(p)))
     amount=estimate(t);fee=estimate(t,True)
     if rework:amount=math.ceil(amount/2);fee=math.ceil(fee/2)
     if not rework and u['launches']>=2:
         checked=any(n.get('progress','').split(maxsplit=2)[:2]==['派工复核',i] for n in p.get('notes',[]))
         if not checked or reviewed_jobs(p)<u['launches']-1:
-            raise ValueError(review_text(p,cost_audit(p))+f'新增外派预计 ${fee/UNIT:.6g}。先验收已有成果，确有必要再 checkpoint 派工复核 {i} 增派理由')
+            raise DispatchLimit(review_text(p,cost_audit(p))+f'新增外派预计 ${fee/UNIT:.6g}。先验收已有成果，确有必要再 checkpoint 派工复核 {i} 增派理由')
     other=sum(1 for j in p.get('_reserves',{}) if j!=i)
     require(('tokens' not in b or u['tokens']+amount<=b['tokens']*.70)
             and ('requests' not in b or u['requests']+6*(1+other)<=b['requests']*.70)
@@ -1040,6 +1077,7 @@ def hook(h):
     record_progress(p)  # Handle receipts from an already connected older MCP before new usage.
     if event=='Stop' and (p.get('_worker') or p.get('successor')):return {}
     if event=='Stop':
+        out={}
         if p and p.get('tasks'):
             sync(h,p)
             if p.get('_version')==4:recheck(p)
@@ -1049,12 +1087,13 @@ def hook(h):
                         try:valid=artifact(p,d['artifact'])==d['sha256']
                         except (OSError,ValueError):valid=False
                         if not valid:p['done'].pop(i)
+            notice(p,out,event)
             save(k,p)
         if p and (p.get('required') or p['tasks']) and (not p['tasks'] or p['done'].keys()!=p['tasks'].keys()):
             p['incomplete']=True;save(k,p)
             if not h.get('stop_hook_active') and not re.search('【受阻】|【待确认】',h.get('last_assistant_message') or ''):
-                return dict(decision='block',reason='任务未验收，检查 plan_status，完成余项或明确【受阻】和已保存进度。')
-        return {}
+                out.update(decision='block',reason='任务未验收，检查 plan_status，完成余项或明确【受阻】和已保存进度。')
+        return out
     if event=='PreToolUse' and check_worker(h,p):
         p.setdefault('tasks',{})
         p.setdefault('required',False)
@@ -1116,8 +1155,22 @@ def hook(h):
             note=out.setdefault('hookSpecificOutput',dict(hookEventName='PreToolUse'))
             note['additionalContext']=(note.get('additionalContext','')+f' 最近输入 {n}，{tip}。').strip()
         p['_context_level']=alarm
+        notice(p,out,event)
     save(k,p)
     return out
+
+def denied_notice(h,out,dispatch):
+    # The rejected tool transaction rolled back. Persist only alert state.
+    k=key(h['session_id'],h['turn_id'])
+    p=load(k)
+    if not p.get('tasks') or p.get('_worker'):return
+    record_progress(p)
+    sync(h,p)
+    notice(p,out,'PreToolUse',dispatch)
+    if 'systemMessage' in out:
+        saved=load(k)
+        saved['_notice']=p['_notice']
+        save(k,saved)
 
 if __name__=='__main__':
     if sys.argv[1]=='mcp': mcp()
@@ -1129,4 +1182,7 @@ if __name__=='__main__':
         except Exception as e:
             if h.get('hook_event_name')!='PreToolUse': raise
             out={'hookSpecificOutput':dict(hookEventName='PreToolUse',permissionDecision='deny',permissionDecisionReason='agent-efficiency 拒绝：'+str(e))}
+            if isinstance(e,ValueError) and h.get('session_id') and h.get('turn_id'):
+                try:transaction(denied_notice,h,out,isinstance(e,DispatchLimit))
+                except (ValueError,OSError,sqlite3.Error):pass  # Never replace the original denial.
         print(json.dumps(out,ensure_ascii=False))
